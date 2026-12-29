@@ -6,30 +6,76 @@ on:
   workflow_dispatch:
     inputs:
       machine:
-        description: Yocto MACHINE to build
+        description: Yocto MACHINE to build (all = every machine)
         required: true
-        default: rk3568-mixtile-edge2
+        default: all
         type: choice
         options:
+          - all
           - rk3568-mixtile-edge2
           - rk3588-mixtile-blade3
           - rk3588-mixtile-core3588e
 
 permissions:
-  contents: write
-
-concurrency:
-  group: build-${{ inputs.machine }}
-  cancel-in-progress: false
+  contents: read
 
 env:
-  MACHINE: ${{ inputs.machine }}
   FC_BUILD: ${{ github.workspace }}/build
 
 jobs:
+  # Created up front so image jobs can upload straight into it as they finish,
+  # the same shape release.yml uses. A draft is invisible until promoted, so a
+  # run that produces nothing never shows up as a release.
+  prepare:
+    runs-on: ubuntu-24.04
+    name: Create pre-release
+    permissions:
+      contents: write
+    outputs:
+      tag: ${{ steps.tag.outputs.tag }}
+    steps:
+      - name: Create draft pre-release
+        id: tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          # Tag is <UTC date>-b<run number>, but the date is only meaningful at
+          # first creation: a re-run can land on a different UTC day, and the
+          # tag must not move. So the release this run already owns is found by
+          # run id -- exact, and independent of whatever the tag ended up being.
+          marker="<!-- focalcrest-build-run-id: ${GITHUB_RUN_ID} -->"
+          matches="$(gh api --paginate "/repos/${GITHUB_REPOSITORY}/releases?per_page=100" \
+                     --jq ".[] | select((.body // \"\") | contains(\"${marker}\")) | .tag_name")"
+          tag="$(printf '%s' "${matches}" | head -n1)"
+          if [ -z "${tag}" ]; then
+              tag="$(date -u +%Y.%m.%d)-b${GITHUB_RUN_NUMBER}"
+              notes="$(printf '%s\n\nBuilt from commit %s\nWorkflow run #%s\n' \
+                       "${marker}" "${GITHUB_SHA}" "${GITHUB_RUN_NUMBER}")"
+              gh release create "${tag}" \
+                  --target "${GITHUB_SHA}" \
+                  --title "Mixtile Yocto ${tag}" \
+                  --draft \
+                  --prerelease \
+                  --notes "${notes}" \
+                  --generate-notes
+          fi
+          echo "tag=${tag}" >> "${GITHUB_OUTPUT}"
+
   build:
     runs-on: ubuntu-24.04
+    name: Build ${{ matrix.machine }}
     timeout-minutes: 360
+    needs: prepare
+    permissions:
+      contents: write
+    strategy:
+      fail-fast: false
+      matrix:
+        machine: ${{ inputs.machine == 'all' && fromJSON('["rk3568-mixtile-edge2","rk3588-mixtile-blade3","rk3588-mixtile-core3588e"]') || fromJSON(format('["{0}"]', inputs.machine)) }}
+    env:
+      MACHINE: ${{ matrix.machine }}
 
     steps:
       - uses: actions/checkout@v5
@@ -106,10 +152,7 @@ jobs:
           du -sh "$FC_BUILD" || true
           df -h /
 
-          {
-            echo "wic=$WIC"
-            echo "tag=${MACHINE}-$(date -u +%Y%m%d)"
-          } >> "$GITHUB_OUTPUT"
+          echo "wic=$WIC" >> "$GITHUB_OUTPUT"
 
           {
             echo "### Layer baseline"
@@ -118,34 +161,64 @@ jobs:
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
 
-      - uses: actions/upload-artifact@v4
-        with:
-          name: ${{ env.MACHINE }}-image
-          path: ${{ steps.collect.outputs.wic }}
-          retention-days: 14
-
-      - name: Publish release
+      # Straight into the draft pre-release rather than through an artifact: the
+      # image is the product, and an artifact copy of it would be a second copy
+      # of the tarball that nothing ever reads.
+      - name: Upload image to pre-release
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_REPO: ${{ github.repository }}
-          TAG: ${{ steps.collect.outputs.tag }}
+          TAG: ${{ needs.prepare.outputs.tag }}
           WIC: ${{ steps.collect.outputs.wic }}
-          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
-          HEAD_SHA: ${{ github.sha }}
         run: |
           set -euxo pipefail
-          NOTES="$GITHUB_WORKSPACE/release-notes.md"
-          cat > "$NOTES" <<EOF
-          - machine: \`${MACHINE}\`
-          - run: ${RUN_URL}
-          EOF
+          ASSET="focalcrest-image-base-${MACHINE}.wic"
+          STAGE="$RUNNER_TEMP/release"
+          mkdir -p "$STAGE"
+          cp -f "$WIC" "$STAGE/$ASSET"
+          gh release upload "${TAG}" "$STAGE/$ASSET" --clobber
 
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" "$WIC" --clobber
-            gh release edit "$TAG" --title "$TAG" --notes-file "$NOTES" --latest
-          else
-            gh release create "$TAG" "$WIC" \
-              --title "$TAG" --notes-file "$NOTES" \
-              --target "$HEAD_SHA" --latest
+  publish:
+    runs-on: ubuntu-24.04
+    needs: [prepare, build]
+    name: Publish pre-release
+    # always(), so that the draft prepare created is always either promoted or
+    # dropped -- an abandoned draft would otherwise outlive every run that was
+    # cancelled or failed outright.
+    if: always()
+    permissions:
+      contents: write
+    steps:
+      - name: Promote draft to pre-release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+          BUILD_RESULT: ${{ needs.build.result }}
+        run: |
+          set -eu
+          [ -n "${TAG}" ] || { echo "Error: no tag, prepare did not run"; exit 1; }
+          count="$(gh release view "${TAG}" --json assets \
+                   --jq '[.assets[] | select(.name | endswith(".wic"))] | length')"
+          # A manual build publishes whatever succeeded; formal releases are
+          # tag-driven and all-or-nothing (see release.yml). Anything other than
+          # success or failure -- cancelled, skipped -- publishes nothing.
+          #
+          # Dropping the draft is this job's own tag and nothing else; finished
+          # releases are never touched here.
+          if [ "${BUILD_RESULT}" != "success" ] && [ "${BUILD_RESULT}" != "failure" ]; then
+              gh release delete "${TAG}" --yes --cleanup-tag || true
+              echo "build was ${BUILD_RESULT}, dropped the empty draft"
+              exit 0
           fi
+          if [ "${count}" -eq 0 ]; then
+              gh release delete "${TAG}" --yes --cleanup-tag || true
+              echo "Error: no images to publish"
+              exit 1
+          fi
+          title="Mixtile Yocto ${TAG}"
+          [ "${BUILD_RESULT}" == "success" ] || title="${title} (partial)"
+          gh release edit "${TAG}" --title "${title}" --draft=false --prerelease
+          echo "### [${TAG}](${{ github.server_url }}/${{ github.repository }}/releases/tag/${TAG}) — ${count} image(s)" \
+              >> "${GITHUB_STEP_SUMMARY}"

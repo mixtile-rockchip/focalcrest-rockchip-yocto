@@ -1,0 +1,165 @@
+name: Release
+
+run-name: Release ${{ github.ref_name }}
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+env:
+  FC_BUILD: ${{ github.workspace }}/build
+
+jobs:
+  # Created as a draft so image jobs have somewhere to upload as they finish,
+  # while an incomplete set never becomes visible as a release.
+  prepare_release:
+    runs-on: ubuntu-24.04
+    name: Create release
+    permissions:
+      contents: write
+    steps:
+      - name: Create draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          gh release view "${GITHUB_REF_NAME}" > /dev/null 2>&1 ||
+            gh release create "${GITHUB_REF_NAME}" \
+                --draft \
+                --title "Mixtile Yocto ${GITHUB_REF_NAME}" \
+                --generate-notes
+
+  build:
+    runs-on: ubuntu-24.04
+    name: Build ${{ matrix.machine }}
+    timeout-minutes: 360
+    needs: prepare_release
+    permissions:
+      contents: write
+    strategy:
+      fail-fast: false
+      matrix:
+        machine: [rk3568-mixtile-edge2, rk3588-mixtile-blade3, rk3588-mixtile-core3588e]
+    env:
+      MACHINE: ${{ matrix.machine }}
+
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          submodules: recursive
+
+      - name: Report capacity
+        shell: bash
+        run: |
+          set -euxo pipefail
+          echo "cores=$(nproc)  mem=$(free -g | awk '/^Mem:/{print $2}')GB"
+          df -h /
+
+      - name: Install dependencies
+        shell: bash
+        run: |
+          set -euxo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            gawk wget git diffstat unzip texinfo gcc build-essential chrpath \
+            socat cpio python3 python3-pip python3-pexpect python3-git \
+            python3-jinja2 python3-subunit xz-utils debianutils iputils-ping \
+            zstd liblz4-tool file locales libacl1
+          sudo locale-gen en_US.UTF-8
+
+      - name: Configure build
+        shell: bash
+        run: |
+          set -euxo pipefail
+          # oe-init-build-env references unset vars ($BBSERVER); set -u is fatal there
+          set +u
+          . ./setup-env.sh "$FC_BUILD"
+          set -u
+          cat >> conf/auto.conf <<'EOF'
+          INHERIT += "own-mirrors"
+          SOURCE_MIRROR_URL = "https://downloads.yoctoproject.org/mirror/sources/"
+          BB_NO_NETWORK = "0"
+          EOF
+          echo "MACHINE = \"$MACHINE\"" >> conf/auto.conf
+
+      - name: Build image
+        shell: bash
+        run: |
+          set -euxo pipefail
+          set +u
+          . ./setup-env.sh "$FC_BUILD"
+          set -u
+
+          # Ubuntu 24.04 AppArmor blocks unprivileged user namespaces, which
+          # bitbake needs. Try the sysctl first; if it is still enforced, drop
+          # bitbake's network isolation instead of failing the whole build.
+          U=/proc/sys/kernel/apparmor_restrict_unprivileged_userns
+          if [ -f "$U" ]; then
+            sudo sh -c "echo 0 > $U" || true
+            if [ "$(cat "$U")" = "1" ]; then
+              sed -i 's/bb.utils.disable_network(uid, gid)/pass  # disabled on GitHub runner/' \
+                "$GITHUB_WORKSPACE/layers/bitbake/bin/bitbake-worker"
+            fi
+          fi
+
+          bitbake focalcrest-image-base
+
+      - name: Locate image
+        id: collect
+        shell: bash
+        run: |
+          set -euxo pipefail
+          D="$FC_BUILD/tmp/deploy/images/$MACHINE"
+          ls -lah "$D"
+          WIC=$(readlink -f "$(ls -t "$D"/focalcrest-image-base-*.rootfs-*.wic | head -1)")
+          ls -lh "$WIC"
+
+          # Build footprint, for sizing future runs
+          du -sh "$FC_BUILD" || true
+          df -h /
+
+          echo "wic=$WIC" >> "$GITHUB_OUTPUT"
+
+          {
+            echo "### Layer baseline"
+            echo '```'
+            git submodule status
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      # --clobber so re-running a failed machine replaces its asset.
+      - name: Upload image to release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          WIC: ${{ steps.collect.outputs.wic }}
+        run: |
+          set -euxo pipefail
+          ASSET="focalcrest-image-base-${MACHINE}.wic"
+          STAGE="$RUNNER_TEMP/release"
+          mkdir -p "$STAGE"
+          cp -f "$WIC" "$STAGE/$ASSET"
+          gh release upload "${GITHUB_REF_NAME}" "$STAGE/$ASSET" --clobber
+
+  # Only a complete image set is published; otherwise the draft stays for
+  # inspection and the failed machine can be re-run into it.
+  publish:
+    runs-on: ubuntu-24.04
+    needs: build
+    name: Publish release
+    permissions:
+      contents: write
+    steps:
+      # No checkout, so gh needs the repo named explicitly.
+      - name: Promote draft to release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          gh release edit "${GITHUB_REF_NAME}" --draft=false --latest
+          echo "### [${GITHUB_REF_NAME}](${{ github.server_url }}/${{ github.repository }}/releases/tag/${GITHUB_REF_NAME})" \
+              >> "${GITHUB_STEP_SUMMARY}"
